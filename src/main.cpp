@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "AudioFileSourceSD.h"
-#include "AudioFileSourceID3.h"
+#include "AudioFileSourceID3Ember.h"
 #include "AudioGeneratorMP3.h"
 #include "AudioGeneratorFLAC.h"
 #include "AudioGeneratorWAV.h"
@@ -455,7 +455,7 @@ enum AudioFormat { FMT_MP3, FMT_FLAC, FMT_WAV, FMT_AAC };
 static AudioFormat        curFormat = FMT_MP3;
 static AudioGenerator     *decoder = nullptr;
 static AudioFileSourceSD  *file = nullptr;
-static AudioFileSourceID3 *id3  = nullptr;
+static AudioFileSourceID3Ember *id3  = nullptr;
 // Remote playback (Subsonic/Gonic): the active network source is exposed as
 // netStream (AudioFileSource*) so the progress bar and seeking work for both
 // local and remote audio; netSrc is the reusable seekable HTTP object that
@@ -768,9 +768,8 @@ public:
 static fft_t fft;
 
 // ---------- Now Playing: album art ----------
-// Art is decoded once per album into coverSprite and only re-decoded when the
-// playing folder changes (see playQueuePos); auto-advance within an album keeps
-// whatever is already on screen instead of touching the SD card again.
+// Art is decoded into coverSprite each time the playing track changes (see
+// playQueuePos), so per-track art in mixed folders works; never on redraws.
 static const int COVER_W = 105, COVER_H = 105;
 static const int COVER_X = 6,   COVER_Y = 6;   // top border matches left border
 
@@ -788,22 +787,78 @@ static bool artLoaded = false;
 static M5Canvas *turntableSprite = nullptr;
 static bool turntableSpriteOk = false;
 
-static const size_t ART_SCAN_MAX = 16384;      // generous enough to pass long EXIF/ID3 headers
-static uint8_t artScanBuf[ART_SCAN_MAX];
-
-// Scan the first ART_SCAN_MAX bytes of an open file for an embedded image signature.
-static ImgFmt findImageStart(File &f, size_t &outOffset) {
+// Where a file's embedded picture lives, found by actually parsing the
+// container -- the ID3v2 APIC/PIC frame (via AudioFileSourceID3Ember) or a
+// FLAC PICTURE metadata block. This replaced a byte scan of the first 16KB
+// for image signatures, which false-matched: "BM" (BMP) inside ordinary tag
+// text such as a BMG ISRC code ("GBBMQ..."), or FF D8 (JPEG) by chance in
+// the compressed audio of art-less tracks.
+static bool findFlacPicture(File &f, size_t &outOffset) {
+    uint8_t b[4];
     f.seek(0);
-    size_t n = f.read(artScanBuf, ART_SCAN_MAX);
-    for (size_t i = 0; i < n; i++) {
-        if (i + 1 < n && artScanBuf[i] == 0xFF && artScanBuf[i+1] == 0xD8) { outOffset = i; return ImgFmt::JPEG; }
-        if (i + 7 < n && artScanBuf[i] == 0x89 && artScanBuf[i+1] == 'P' && artScanBuf[i+2] == 'N' && artScanBuf[i+3] == 'G' &&
-            artScanBuf[i+4] == 0x0D && artScanBuf[i+5] == 0x0A && artScanBuf[i+6] == 0x1A && artScanBuf[i+7] == 0x0A) { outOffset = i; return ImgFmt::PNG; }
-        if (i + 1 < n && artScanBuf[i] == 'B' && artScanBuf[i+1] == 'M') { outOffset = i; return ImgFmt::BMP; }
-        if (i + 5 < n && artScanBuf[i] == 'G' && artScanBuf[i+1] == 'I' && artScanBuf[i+2] == 'F' && artScanBuf[i+3] == '8' &&
-            (artScanBuf[i+4] == '7' || artScanBuf[i+4] == '9') && artScanBuf[i+5] == 'a') { outOffset = i; return ImgFmt::GIF; }
-        if (i + 3 < n && artScanBuf[i] == 'q' && artScanBuf[i+1] == 'o' && artScanBuf[i+2] == 'i' && artScanBuf[i+3] == 'f') { outOffset = i; return ImgFmt::QOI; }
+    if (f.read(b, 4) != 4 || memcmp(b, "fLaC", 4) != 0) return false;
+    size_t pos = 4, size = f.size();
+    for (int blocks = 0; blocks < 64 && pos + 4 <= size; blocks++) {
+        uint8_t h[4];
+        f.seek(pos);
+        if (f.read(h, 4) != 4) return false;
+        bool last = h[0] & 0x80;
+        uint8_t type = h[0] & 0x7F;
+        size_t len = ((size_t)h[1] << 16) | ((size_t)h[2] << 8) | h[3];
+        size_t body = pos + 4;
+        if (body + len > size) return false;
+        if (type == 6) {   // PICTURE: type, mime, description, 4x dims, data
+            auto u32 = [&](size_t at, uint32_t &v) {
+                uint8_t x[4];
+                f.seek(at);
+                if (f.read(x, 4) != 4) return false;
+                v = ((uint32_t)x[0] << 24) | ((uint32_t)x[1] << 16) | ((uint32_t)x[2] << 8) | x[3];
+                return true;
+            };
+            uint32_t mimeLen, descLen, dataLen;
+            size_t p = body + 4;
+            if (!u32(p, mimeLen)) return false;
+            p += 4 + mimeLen;
+            if (!u32(p, descLen)) return false;
+            p += 4 + descLen + 16;
+            if (!u32(p, dataLen)) return false;
+            p += 4;
+            if (dataLen == 0 || p + dataLen > body + len) return false;
+            outOffset = p;
+            return true;
+        }
+        if (last) break;
+        pos = body + len;
     }
+    return false;
+}
+
+static bool findEmbeddedPicture(const char* path, File &f, size_t &outOffset) {
+    {
+        // A throwaway parse of just the tag -- cheap, since the parser seeks
+        // past frames instead of reading them -- so this never depends on the
+        // playback source's read state.
+        AudioFileSourceSD src(path);
+        AudioFileSourceID3Ember tag(&src);
+        uint8_t first[16];
+        tag.read(first, sizeof(first));
+        if (tag.hasPicture()) { outOffset = tag.pictureOffset(); return true; }
+    }
+    return findFlacPicture(f, outOffset);
+}
+
+// The picture's format, from the signature at its very first bytes only.
+static ImgFmt imageFormatAt(File &f, size_t offset) {
+    uint8_t b[8];
+    f.seek(offset);
+    size_t n = f.read(b, sizeof(b));
+    if (n >= 2 && b[0] == 0xFF && b[1] == 0xD8) return ImgFmt::JPEG;
+    if (n >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' &&
+        b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) return ImgFmt::PNG;
+    if (n >= 2 && b[0] == 'B' && b[1] == 'M') return ImgFmt::BMP;
+    if (n >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' &&
+        (b[4] == '7' || b[4] == '9') && b[5] == 'a') return ImgFmt::GIF;
+    if (n >= 4 && b[0] == 'q' && b[1] == 'o' && b[2] == 'i' && b[3] == 'f') return ImgFmt::QOI;
     return ImgFmt::NONE;
 }
 
@@ -1024,7 +1079,7 @@ static void loadAlbumArt(const char* path) {
     if (!f) { coverHasArt = false; drawTurntableFrame(); return; }
 
     size_t offset = 0;
-    ImgFmt fmt = findImageStart(f, offset);
+    ImgFmt fmt = findEmbeddedPicture(path, f, offset) ? imageFormatAt(f, offset) : ImgFmt::NONE;
     if (fmt == ImgFmt::NONE || fmt == ImgFmt::GIF) {   // GIF has no M5GFX draw call available
         f.close();
         coverHasArt = false;
@@ -1488,7 +1543,7 @@ static void playQueuePos(int pos) {
     curArtist[0] = curTitle[0] = curAlbum[0] = '\0';
     curFormat = formatForName(queueName(pos));
     file = new AudioFileSourceSD(full);
-    id3  = new AudioFileSourceID3(file);
+    id3  = new AudioFileSourceID3Ember(file);
     id3->RegisterMetadataCB(mp3MetadataCB, nullptr);
     switch (curFormat) {
         case FMT_FLAC: decoder = new AudioGeneratorFLAC(); break;
